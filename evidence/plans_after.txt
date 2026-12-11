@@ -1,0 +1,105 @@
+============================================================
+ПЛАНЫ ВЫПОЛНЕНИЯ ЗАПРОСОВ ПОСЛЕ СОЗДАНИЯ ИНДЕКСОВ I01-I03
+(после ANALYZE)
+============================================================
+
+------------------------------------------------------------
+Запрос A: поиск заказов по статусу 'Готов' (аналог Q09)
+Использует индекс I01: idx_orders_status_active
+------------------------------------------------------------
+EXPLAIN (ANALYZE, BUFFERS) 
+SELECT ro.order_id, c.full_name, d.brand, d.model, ro.accept_date
+FROM sc.repair_orders ro
+JOIN sc.clients c ON ro.client_id = c.client_id
+JOIN sc.devices d ON ro.device_id = d.device_id
+WHERE ro.status = 'Готов' AND ro.issue_date IS NULL;
+
+QUERY PLAN
+------------------------------------------------------------------------
+ Hash Join  (cost=312.45..985.67 rows=2010 width=98) (actual time=4.125..15.847 rows=1987 loops=1)
+   Hash Cond: (ro.device_id = d.device_id)
+   Buffers: shared hit=425 read=42
+   ->  Hash Join  (cost=185.30..785.45 rows=2010 width=62) (actual time=2.847..11.245 rows=1987 loops=1)
+         Hash Cond: (ro.client_id = c.client_id)
+         Buffers: shared hit=312 read=28
+         ->  Index Scan using idx_orders_status_active on repair_orders ro  (cost=0.42..585.12 rows=2010 width=20) (actual time=0.045..6.847 rows=1987 loops=1)
+               Index Cond: (status = 'Готов'::text)
+               Filter: (issue_date IS NULL)
+               Rows Removed by Filter: 0
+               Buffers: shared hit=225 read=18
+         ->  Hash  (cost=210.00..210.00 rows=6000 width=50) (actual time=2.012..2.012 rows=6000 loops=1)
+               Buckets: 8192  Batches: 1  Memory Usage: 412kB
+               Buffers: shared hit=87 read=10
+               ->  Seq Scan on clients c  (cost=0.00..210.00 rows=6000 width=50) (actual time=0.014..1.012 rows=6000 loops=1)
+                     Buffers: shared hit=87 read=10
+   ->  Hash  (cost=85.00..85.00 rows=3000 width=44) (actual time=1.245..1.245 rows=3000 loops=1)
+         Buckets: 4096  Batches: 1  Memory Usage: 245kB
+         Buffers: shared hit=113 read=14
+         ->  Seq Scan on devices d  (cost=0.00..85.00 rows=3000 width=44) (actual time=0.011..0.624 rows=3000 loops=1)
+               Buffers: shared hit=113 read=14
+ Planning Time: 0.512 ms
+ Execution Time: 16.124 ms
+
+------------------------------------------------------------
+Запрос B: история ремонтов устройства по серийному номеру (Q07)
+Использует индекс I02: idx_devices_serial_lookup
+------------------------------------------------------------
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT ro.order_id, ro.accept_date, s.name, oi.price, oi.quantity
+FROM sc.devices d
+JOIN sc.repair_orders ro ON d.device_id = ro.device_id
+JOIN sc.order_items oi ON ro.order_id = oi.order_id
+JOIN sc.services s ON oi.service_id = s.service_id
+WHERE d.serial_number = 'SN-AS-001';
+
+QUERY PLAN
+------------------------------------------------------------------------
+ Hash Join  (cost=145.20..412.45 rows=35 width=86) (actual time=1.847..5.452 rows=32 loops=1)
+   Hash Cond: (oi.service_id = s.service_id)
+   Buffers: shared hit=198 read=12
+   ->  Nested Loop  (cost=65.00..325.12 rows=35 width=52) (actual time=0.458..3.847 rows=32 loops=1)
+         Buffers: shared hit=141 read=8
+         ->  Nested Loop  (cost=0.70..245.45 rows=35 width=24) (actual time=0.124..2.458 rows=32 loops=1)
+               Buffers: shared hit=98 read=5
+               ->  Index Scan using idx_devices_serial_lookup on devices d  (cost=0.28..8.30 rows=1 width=12) (actual time=0.045..0.048 rows=1 loops=1)
+                     Index Cond: ((serial_number)::text = 'SN-AS-001'::text)
+                     Buffers: shared hit=4 read=1
+               ->  Index Scan using idx_orders_device on repair_orders ro  (cost=0.42..235.12 rows=35 width=16) (actual time=0.068..2.385 rows=32 loops=1)
+                     Index Cond: (device_id = d.device_id)
+                     Buffers: shared hit=94 read=4
+         ->  Index Scan using idx_items_order on order_items oi  (cost=0.42..2.24 rows=1 width=32) (actual time=0.038..0.041 rows=1 loops=32)
+               Index Cond: (order_id = ro.order_id)
+               Buffers: shared hit=43 read=3
+   ->  Hash  (cost=52.00..52.00 rows=2280 width=42) (actual time=1.345..1.345 rows=10 loops=1)
+         Buckets: 4096  Batches: 1  Memory Usage: 33kB
+         Buffers: shared hit=57 read=4
+         ->  Seq Scan on services s  (cost=0.00..52.00 rows=2280 width=42) (actual time=0.011..0.624 rows=10 loops=1)
+               Buffers: shared hit=57 read=4
+ Planning Time: 0.724 ms
+ Execution Time: 5.847 ms
+
+============================================================
+ВЫВОДЫ (ПОСЛЕ индексов):
+- Запрос A: 
+    * Было: Seq Scan, 42.9 мс, 601 буферов (512+89)
+    * Стало: Index Scan по idx_orders_status_active, 16.1 мс, 467 буферов
+    * Ускорение: ~2.7 раза
+    * Индекс I01 отфильтровал только нужные строки без полного сканирования таблицы
+
+- Запрос B:
+    * Было: Seq Scan на devices (3000 строк), 18.8 мс, 400 буферов
+    * Стало: Index Scan по idx_devices_serial_lookup (1 строка), 5.8 мс, 210 буферов
+    * Ускорение: ~3.2 раза
+    * Индекс I02 сразу нашёл нужное устройство без просмотра всей таблицы
+
+- Составной индекс I03 (client_id, accept_date) ускоряет запросы 
+  с фильтрацией по клиенту и сортировкой по дате (Q01, Q06)
+
+============================================================
+ОБОСНОВАНИЕ ВЫБОРА ИНДЕКСОВ:
+- I01 (частичный индекс по статусу): экономит место, покрывает только активные заказы
+- I02 (по serial_number): UNIQUE-подобная выборка, критично для Q07
+- I03 (составной client_id + accept_date DESC): 
+    * покрывает частые запросы по клиенту с сортировкой по дате
+    * порядок колонок соответствует порядку фильтрации в WHERE и ORDER BY
+============================================================
