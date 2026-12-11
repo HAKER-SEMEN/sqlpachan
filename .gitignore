@@ -1,0 +1,9 @@
+*.dump
+*.sql.gz
+backup/*.dump
+backup/*.sql
+
+.vscode/
+.idea/
+*.swp
+*~
